@@ -807,6 +807,7 @@ def compute_structure(bars, timeline=None, seed=None):
     tl = timeline or DEFAULT_TIMELINE
     unit = timeline_unit(tl)
     head, mid, tail = _ladder_split(tl, unit)
+    if all(n.startswith('Prof ') for n, _b, _l in tl): seed = None          # struttura del profilo: lunghezze esatte, senza variazione col seed
     head, tail = _vary_ladder(head, tail, bars, seed)
     if seed is not None and tuple(n for n, _b, _l in tl) in _BODY_VARIANT_SIGS: mid = _vary_body(tl, mid, seed)
     fixed = sum(b for _n, b, _l in head + tail)
@@ -1517,6 +1518,7 @@ for _g, _d in PATTERN_LIB.items():            # controllo all'avvio: ogni patter
 
 def vary_genre(g, seed, name=None):
     """Copia del genere con pattern variati in modo deterministico dal seed (+ 'alt': variante B per le frasi pari)."""
+    if g.get('profile_fixed'): return dict(g)                 # brano simile: i pattern del profilo non si variano
     g2 = dict(g)
     rs = random.Random(int(seed) * 7919 + 11)
     kick, bass = list(g['kick']), list(g['bass'])
@@ -1784,6 +1786,216 @@ def _finalize_tracks(tracks, g, seed, split_drums=False):
     if g.get('human') and g.get('humanize', True): _humanize(tracks, g['human'], seed)
     if split_drums and 'drums' in tracks: tracks = split_drum_track(tracks)
     return tracks
+
+# ================= BRANO SIMILE: analisi di un MIDI in un "profilo" =================
+# La logica e' quella della trascrizione audio->MIDI (griglia a sedicesimi, correzione di fase della griglia, strumenti separati), ma tutta con regole e statistica, senza reti neurali.
+# Da un MIDI (anche trascritto da MuScriptor) ricava BPM, tonalita', accordi per battuta, pattern di batteria e basso su 16 passi e struttura; il motore li usa per un brano nuovo.
+_KS_MAJ = (6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88)
+_KS_MIN = (6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17)
+_P_KICK, _P_SNARE, _P_CLAP, _P_HAT, _P_OPEN, _P_CRASH = (35, 36), (38, 40), (39,), (42, 44), (46,), (49, 51, 52, 55, 57)
+
+
+def _corr(a, b):
+    n = len(a); ma, mb = sum(a) / n, sum(b) / n
+    num = sum((x - ma) * (y - mb) for x, y in zip(a, b))
+    den = math.sqrt(sum((x - ma) ** 2 for x in a) * sum((y - mb) ** 2 for y in b))
+    return num / den if den else 0.0
+
+
+def _read_midi_notes(data):
+    """Note (inizio, fine, altezza, velocity, canale, traccia, nome) di un MIDI, ticks per beat e BPM (primo cambio di tempo, 120 se assente)."""
+    mid = mido.MidiFile(file=io.BytesIO(data))
+    tpb, bpm, notes = mid.ticks_per_beat, None, []
+    for ti, tr in enumerate(mid.tracks):
+        tick, on, name = 0, {}, ''
+        for e in tr:
+            tick += e.time
+            if e.type == 'track_name': name = e.name
+            elif e.type == 'set_tempo' and bpm is None: bpm = 60e6 / e.tempo
+            elif e.type == 'note_on' and e.velocity > 0: on.setdefault((e.channel, e.note), []).append((tick, e.velocity))
+            elif e.type in ('note_off', 'note_on'):
+                lst = on.get((e.channel, e.note))
+                if lst:
+                    st0, v = lst.pop(0); notes.append((st0, max(tick, st0 + 1), e.note, v, e.channel, ti, name))
+    return tpb, bpm or 120.0, sorted(notes)
+
+
+def analyze_midi_profile(data):
+    """Profilo di un MIDI: fase della griglia, tonalita' e modo, giri di accordi, pattern di batteria e basso su 16 passi, struttura a blocchi di 8 battute."""
+    tpb, bpm, notes = _read_midi_notes(data)
+    if not notes: raise ValueError("Il MIDI non contiene note.")
+    step, bar = tpb / 4.0, tpb * 4.0
+    st16 = lambda t: int(round((t % bar) / step)) % 16
+    # 1) fase: di quanti sedicesimi la griglia e' sfasata (kick e rullante devono cadere su 0/8 e 4/12)
+    dr0 = [n for n in notes if n[4] == 9]
+    kk, ss = Counter(st16(n[0]) for n in dr0 if n[2] in _P_KICK), Counter(st16(n[0]) for n in dr0 if n[2] in _P_SNARE + _P_CLAP)
+    wk, ws = {0: 3, 8: 2, 4: 2, 12: 2}, {4: 3, 12: 3}
+    shift = max(range(16), key=lambda sh: (sum(c * wk.get((p - sh) % 16, 0) for p, c in kk.items()) + sum(c * ws.get((p - sh) % 16, 0) for p, c in ss.items()), -sh)) if (kk or ss) else 0
+    sh_t = shift * step
+    notes = [(a - sh_t, b - sh_t, p, v, ch, ti, nm) for a, b, p, v, ch, ti, nm in notes if a - sh_t >= 0]
+    drums = [n for n in notes if n[4] == 9]
+    pitched = [n for n in notes if n[4] != 9]
+    nbars = int(max(n[0] for n in notes) // bar) + 1
+    # 2) ruoli degli strumenti melodici: basso (registro piu' basso), armonia (note simultanee), lead (monofonico)
+    groups = {}
+    for n in pitched: groups.setdefault((n[5], n[4]), []).append(n)
+    info = []
+    for key, ns in groups.items():
+        if len(ns) < 8: continue
+        pit = sorted(x[2] for x in ns); onsets = Counter(round(x[0]) for x in ns)
+        info.append({'ns': ns, 'med': pit[len(pit) // 2], 'poly': len(ns) / len(onsets), 'dur': sum(x[1] - x[0] for x in ns) / len(ns), 'name': ns[0][6]})
+    bass_g = None
+    if info:
+        cand = min(info, key=lambda d: d['med'])
+        if cand['med'] < 55 or 'bass' in cand['name'].lower(): bass_g = cand
+    harm = [d for d in info if d is not bass_g and d['poly'] >= 1.6]
+    lead = [d for d in info if d is not bass_g and d['poly'] < 1.6]
+    bass_n = bass_g['ns'] if bass_g else []
+    harm_n = [n for d in harm for n in d['ns']]; lead_n = [n for d in lead for n in d['ns']]
+    # 3) tonalita' e modo (Krumhansl-Schmuckler pesata sulla durata; il basso conta di piu'; la tonica segue il basso se e' quasi una nota sola)
+    w = [0.0] * 12
+    for a, b, p, v, ch, ti, nm in pitched: w[p % 12] += min(b - a, tpb * 2) * (1.5 if (bass_g and (ti, ch) == (bass_n[0][5], bass_n[0][4])) else 1.0)
+    tot = sum(w) or 1.0
+    best = max(((_corr(w, [(_KS_MIN if m == 'min' else _KS_MAJ)[(i - t) % 12] for i in range(12)]), t, m) for t in range(12) for m in ('min', 'maj')))
+    tonic, mode = best[1], best[2]
+    bw = [0.0] * 12
+    for a, b, p, v, ch, ti, nm in bass_n: bw[p % 12] += min(b - a, tpb * 2)
+    btot = sum(bw)
+    if btot and max(bw) / btot >= 0.6:
+        tonic = bw.index(max(bw))
+        w3m, w3M = w[(tonic + 3) % 12], w[(tonic + 4) % 12]
+        mode = 'min' if (w3m + w3M) < 0.03 * tot or w3m >= w3M else 'maj'      # terza assente (basso a pedale): modo ambiguo, si sceglie il minore
+    iv = SCALES['Minore naturale' if mode == 'min' else 'Maggiore']
+    pedal = bool(btot and bw[tonic] / btot >= 0.85)
+    # 4) accordi per battuta (triade che meglio spiega le note della battuta, con peso alle note del basso) -> grado nella tonalita'
+    bar_w = [[0.0] * 12 for _ in range(nbars)]; bar_b = [[0.0] * 12 for _ in range(nbars)]
+    for a, b, p, v, ch, ti, nm in pitched:
+        is_b = bool(bass_g and (ti, ch) == (bass_n[0][5], bass_n[0][4]))
+        for k in range(int(a // bar), min(nbars, int(b // bar) + 1)):
+            ov = min(b, (k + 1) * bar) - max(a, k * bar)
+            if ov > 0:
+                bar_w[k][p % 12] += ov * (1.5 if is_b else 1.0)
+                if is_b: bar_b[k][p % 12] += ov
+    QUAL = ((0, 4, 7), (0, 3, 7), (0, 3, 6))
+    degs = []
+    for k in range(nbars):
+        t_ = sum(bar_w[k]); tb = sum(bar_b[k])
+        if t_ <= 0: degs.append(None); continue
+        bestc = None
+        for r in range(12):
+            for q in QUAL:
+                cs = sum(bar_w[k][(r + i) % 12] for i in q) / t_
+                sc = cs - 0.6 * (1 - cs) + (0.8 * bar_b[k][r] / tb if tb else 0)
+                if bestc is None or sc > bestc[0]: bestc = (sc, r)
+        rel = (bestc[1] - tonic) % 12
+        degs.append(min(range(7), key=lambda i: (min((rel - iv[i]) % 12, (iv[i] - rel) % 12), i)))
+    moving = [k for k in range(nbars) if degs[k] not in (None, 0) and sum(bar_b[k]) > 0]
+    if moving: pedal = sum(1 for k in moving if bar_b[k].index(max(bar_b[k])) == tonic) / len(moving) >= 0.6      # basso fermo sulla tonica mentre gli accordi cambiano
+    # 5) pattern di batteria e basso su 16 passi (sulle battute con kick: il groove vero, non l'introduzione)
+    kick_bars = sorted({int(n[0] // bar) for n in drums if n[2] in _P_KICK})
+    base_bars = set(kick_bars or {int(n[0] // bar) for n in drums} or range(nbars))
+    nb = max(1, len(base_bars))
+
+    def prob(ns, pitches=None):
+        hit = set((int(n[0] // bar), st16(n[0])) for n in ns if (pitches is None or n[2] in pitches) and int(n[0] // bar) in base_bars)
+        c = [0] * 16
+        for _k, sp in hit: c[sp] += 1
+        return [x / nb for x in c]
+    thr = lambda pr, t: [1 if x >= t else 0 for x in pr]
+    p_kick, p_snare, p_clap, p_hat = prob(drums, _P_KICK), prob(drums, _P_SNARE), prob(drums, _P_CLAP), prob(drums, _P_HAT)
+    main_p = _P_KICK + _P_SNARE + _P_CLAP + _P_HAT + _P_OPEN + _P_CRASH
+    p_perc = prob([n for n in drums if n[2] not in main_p])
+    bass_cnt = Counter(int(n[0] // bar) for n in bass_n)
+    bass_bars = [k for k, c in bass_cnt.items() if c >= 4]
+    bb = max(1, len(bass_bars))
+    hit_b = set((int(n[0] // bar), st16(n[0])) for n in bass_n if int(n[0] // bar) in set(bass_bars))
+    p_bass = [0.0] * 16
+    for _k, sp in hit_b: p_bass[sp] += 1.0 / bb
+    bass_pat = thr(p_bass, 0.4)
+    if not any(bass_pat) and any(p_bass): bass_pat[p_bass.index(max(p_bass))] = 1
+    opb = (len(bass_n) / bb) if bass_n else 0
+    off_share = sum(p_bass[i] for i in (2, 6, 10, 14)) / (sum(p_bass) or 1)
+    bass_style = 'rolling' if opb >= 11 else ('offbeat' if bass_n and off_share >= 0.7 and opb <= 6 else None)
+    # 6) giri di accordi: le due sequenze di 4 battute (allineate alle 4 battute) piu' frequenti nelle battute con groove
+    seqs = []
+    for k0 in range(0, nbars - 3, 4):
+        win = degs[k0:k0 + 4]
+        if None in win: continue
+        if kick_bars and sum(1 for k in range(k0, k0 + 4) if k in set(kick_bars)) < 3: continue
+        seqs.append(tuple(win))
+    cnt = Counter(seqs); order = sorted(cnt, key=lambda x: (-cnt[x], seqs.index(x)))
+    loop_a = list(order[0]) if order else [0, 0, 0, 0]
+    loop_b = list(order[1]) if len(order) > 1 else list(loop_a)
+    # 7) struttura: finestre di 8 battute con gli strati presenti; finestre uguali consecutive si fondono in una sezione
+    def present(ns, k0, k1, pitches=None):
+        return sum(1 for n in ns if k0 <= int(n[0] // bar) < k1 and (pitches is None or n[2] in pitches))
+    raw = []
+    for k0 in range(0, nbars, 8):
+        k1 = min(nbars, k0 + 8); ln = k1 - k0
+        if ln < 4 and raw: raw[-1][1] += ln; continue
+        stc, acc = set(), set()
+        if present(drums, k0, k1, _P_KICK) >= ln * 0.5: stc.add('kick')
+        if present(bass_n, k0, k1) >= ln * 0.75: stc.add('bass')
+        hn = [n for n in harm_n if k0 <= int(n[0] // bar) < k1]
+        if len(hn) >= ln * 0.75:
+            md = sum(n[1] - n[0] for n in hn) / len(hn)
+            stc.add('pad' if md >= tpb else ('arp' if len(hn) >= ln * 8 else 'chords'))
+        if present(lead_n, k0, k1) >= ln * 0.5: stc.add('lead')
+        if present(drums, k0, k1, _P_HAT) >= ln: acc.add('hat')
+        if present(drums, k0, k1, _P_SNARE + _P_CLAP) >= ln * 0.5: acc.add('clap')
+        if present(drums, k0, k1, _P_OPEN) >= ln * 0.4: acc.add('open')
+        if present([n for n in drums if n[2] not in main_p], k0, k1) >= ln * 0.4: acc.add('perc')
+        raw.append([k0, ln, stc, acc])
+    wins = []
+    for i, (k0, ln, stc, acc) in enumerate(raw):
+        near = [raw[j][3] for j in (i - 1, i, i + 1) if 0 <= j < len(raw)]
+        ly = set(stc)
+        for a in ('hat', 'clap', 'open', 'perc'):
+            if sum(1 for x in near if a in x) * 2 > len(near) and (a == 'hat' or 'kick' in stc): ly.add(a)      # accessori: maggioranza su 3 finestre; clap, open e perc solo dove c'e' il kick
+        wins.append([k0, ln, frozenset(ly)])
+    while wins and not wins[-1][2]: wins.pop()                  # finestre finali senza note (coda silenziosa)
+    secs = []
+    for k0, ln, ly in wins:
+        ly = ly or frozenset({'pad'})                            # finestra vuota in mezzo al brano: solo atmosfera
+        if secs and secs[-1][1] == ly: secs[-1][0] += ln
+        else: secs.append([ln, ly])
+    timeline = [(f"Prof {i + 1}", ((ln + 2) // 4) * 4 or 4, ly) for i, (ln, ly) in enumerate(secs)]
+    return {'bpm': bpm, 'phase_shift': shift, 'tonic': tonic, 'mode': mode, 'scale': 'Minore naturale' if mode == 'min' else 'Maggiore', 'pedal': pedal,
+            'loops': (loop_a, loop_b), 'chord_seq': degs, 'kick': thr(p_kick, 0.5), 'snare': thr(p_snare, 0.3), 'clap': thr(p_clap, 0.3), 'hat': thr(p_hat, 0.3),
+            'perc': thr(p_perc, 0.35), 'bass': bass_pat, 'bass_style': bass_style, 'timeline': timeline, 'bars': sum(b for _n, b, _l in timeline), 'nbars': nbars,
+            'roles': {'bass': bass_g['name'] if bass_g else None, 'harmony': [d['name'] for d in harm], 'lead': [d['name'] for d in lead], 'bass_notes_bar': round(opb, 1)},
+            'steps': {'kick': p_kick, 'snare': p_snare, 'clap': p_clap, 'hat': p_hat, 'bass': p_bass}}
+
+
+def profile_genre(base, p):
+    """Genere 'simile': parte dal genere scelto (stile, suoni, regole) e ne sostituisce BPM, pattern, giri di accordi e struttura con quelli del profilo."""
+    g = dict(base)
+    g.update(bpm_default=int(round(p['bpm'])), bars_default=p['bars'], timeline=list(p['timeline']), kick=list(p['kick']), snare=list(p['snare']), clap=list(p['clap']),
+             hat=list(p['hat']) if any(p['hat']) else list(base['hat']), bass=list(p['bass']) if any(p['bass']) else list(base['bass']), ghost=[0] * 16, perc=list(p['perc']), perc_note=GM_RIMSHOT,
+             fixed_loops=(list(p['loops'][0]), list(p['loops'][1])), profile_fixed=True, melodic_loops=0, bass_pedal=1 if p['pedal'] else 0, swing=0.0)
+    if p['bass_style']: g['bass_style'] = p['bass_style']
+    for k in ('meter', 'meter_sections', 'tempo_plan'): g.pop(k, None)      # il profilo e' in 4/4 a tempo costante
+    return g
+
+
+def profile_summary(p):
+    """Righe di testo che riassumono cosa e' stato capito dal MIDI."""
+    f = lambda v: ''.join('x' if x else '.' for x in v)
+    deg = lambda l: ' '.join(('I', 'II', 'III', 'IV', 'V', 'VI', 'VII')[d] for d in l)
+    return [f"Tempo: {p['bpm']:.1f} BPM | tonalita': {NOTE_NAMES[p['tonic']]} {'minore' if p['mode'] == 'min' else 'maggiore'} | griglia spostata di {p['phase_shift']} sedicesimi",
+            f"Giro A: {deg(p['loops'][0])} | giro B: {deg(p['loops'][1])}" + (" | basso a pedale sulla tonica" if p['pedal'] else ""),
+            f"Kick   {f(p['kick'])}", f"Snare  {f(p['snare'])}", f"Clap   {f(p['clap'])}", f"Hat    {f(p['hat'])}", f"Basso  {f(p['bass'])} ({p['roles']['bass_notes_bar']} note per battuta)",
+            f"Ruoli: basso = {p['roles']['bass']} | armonia = {', '.join(p['roles']['harmony']) or '-'} | lead = {', '.join(p['roles']['lead']) or '-'}",
+            "Struttura: " + ' | '.join(f"{b} battute: {'+'.join(sorted(l))}" for _n, b, l in p['timeline'])]
+
+
+def generate_like(base_g, profile, seed, split_drums=True, **flags):
+    """Brano nuovo dal profilo di un MIDI: stesso BPM, tonalita', giri di accordi, groove e struttura; il resto (melodie, variazioni) lo genera il motore col seed."""
+    g = dict(profile_genre(base_g, profile), **flags)
+    dna = (profile['tonic'], SCALES[profile['scale']])
+    return g, dna, generate_from_scratch(g, dna, profile['bars'], seed, split_drums)
+
+
 
 def generate_minimal(notes_data, g, submode, bars, seed, dna=None):
     """extract  = REMIX: riarrangia il MIDI originale (stesse armonie/melodia) sul groove del genere.
@@ -2078,6 +2290,8 @@ _TECHNO_PAIRS = [([0, 0, 5, 5], [0, 0, 5, 5]),      # i-VI
 
 def _pick_loops(g, scale):
     """Due giri (A e B) tipici del genere; se la scala ha la terza maggiore si usano giri da modo maggiore."""
+    if g.get('fixed_loops'):                                  # brano simile: giri presi dal profilo del MIDI
+        return list(g['fixed_loops'][0]), list(g['fixed_loops'][1])
     major = 4 in scale[:3]
     if g.get('_name') == 'techno' and not major and random.random() < g.get('melodic_loops', 0):
         a, b = random.choice(_TECHNO_PAIRS); return list(a), list(b)
@@ -3424,6 +3638,7 @@ st.markdown("Trasforma qualsiasi file MIDI in 50+ generi musicali. Ogni genere h
 
 col1, col2 = st.columns([1, 1])
 
+like_profile = None
 with col1:
     source = st.radio("Sorgente", ["Da un MIDI caricato", "Da zero (senza MIDI)"], horizontal=True, key='source')
     scratch = source.startswith("Da zero")
@@ -3439,7 +3654,19 @@ with col1:
         if mode == "minimal":
             submode = st.selectbox("Sotto-modalità", ["extract", "generate"], format_func=lambda x: {"extract": "Remix (riarrangia le note originali)", "generate": "Nuovo tema (dalle note originali)"}[x], key='submode_minimal')
         else:
-            submode = st.selectbox("Sotto-modalità", ["faithful", "generative"], format_func=lambda x: {"faithful": "Faithful (fedele all'originale)", "generative": "Generative (solo tonalità, da zero)"}[x], key='submode_multitrack')
+            submode = st.selectbox("Sotto-modalità", ["faithful", "generative", "like"], format_func=lambda x: {"faithful": "Faithful (fedele all'originale)", "generative": "Generative (solo tonalità, da zero)", "like": "Brano simile (analizza groove, accordi e struttura)"}[x], key='submode_multitrack')
+            if submode == "like" and uploaded_file is not None:
+                _lk = (uploaded_file.name, uploaded_file.size)
+                if st.session_state.get('_like_key') != _lk:
+                    try: st.session_state['_like_prof'], st.session_state['_like_err'] = analyze_midi_profile(uploaded_file.getvalue()), None
+                    except Exception as _e: st.session_state['_like_prof'], st.session_state['_like_err'] = None, str(_e)
+                    st.session_state['_like_key'] = _lk
+                like_profile = st.session_state.get('_like_prof')
+                if st.session_state.get('_like_err'): st.error(f"Analisi del MIDI non riuscita: {st.session_state['_like_err']}")
+                elif like_profile:
+                    with st.expander("Profilo del MIDI analizzato", expanded=True):
+                        st.code("\n".join(profile_summary(like_profile)), language=None)
+                        st.caption("BPM, tonalità, giri di accordi, groove e struttura vengono dal MIDI; melodie e variazioni le genera il motore col seed. Il genere scelto a destra dà lo stile e i suoni.")
     split_drums = st.checkbox("Batteria su tracce separate (Kick / Snare / Hat / Clap)", value=True) if mode == "multitrack" else False
     auto_cc = st.checkbox("Automazioni filtro (CC74), glide e movimento del basso", value=True)
     add_markers = st.checkbox("Marker di sezione nel MIDI", value=True)
@@ -3467,7 +3694,7 @@ with col2:
     genre_list = sorted(GENRES.keys(), key=lambda k: _ascii(GENRE_LABELS.get(k, k)).lower())   # ordine alfabetico per nome
     st.session_state.setdefault('genre', 'techno')
     genre = st.selectbox("Genere Musicale", genre_list, format_func=lambda k: GENRE_LABELS.get(k, k), key='genre')
-    g_defaults = GENRES[genre]
+    g_defaults = profile_genre(GENRES[genre], like_profile) if like_profile else GENRES[genre]
     st.caption('Struttura tipica (' + str(g_defaults['bars_default']) + ' battute):' + _structure_line(g_defaults['bars_default'], g_defaults.get('timeline')))
     with st.expander("Anteprima struttura e strati"):
         _off = st.multiselect("Spegni questi strati in tutto il brano", [t for t in LAYER_ORDER if t != 'event'], key=f"off_{genre}")
@@ -3564,15 +3791,20 @@ if _gen_clicked or _regen_flag:
                     s_name = random_scale_for_genre(genre, rng) if scale_choice == "Random" else scale_choice
                     dna, file_bytes, notes_data = (s_root, SCALES[s_name]), None, []
                     src_name = f"da zero ({NOTE_NAMES[s_root]} {s_name})"
+                elif mode == "multitrack" and submode == "like":
+                    if not like_profile: raise ValueError("Analisi del MIDI non riuscita: scegli un altro file.")
+                    dna, file_bytes, notes_data = (like_profile['tonic'], SCALES[like_profile['scale']]), None, []
+                    src_name = f"{uploaded_file.name} (profilo: {NOTE_NAMES[like_profile['tonic']]} {'minore' if like_profile['mode'] == 'min' else 'maggiore'})"
                 else:
                     dna = None
                     file_bytes = io.BytesIO(uploaded_file.getvalue())
                     notes_data = extract_notes(file_bytes)
                     src_name = uploaded_file.name
-                if not scratch and not notes_data:
+                _like = bool(like_profile) and mode == "multitrack" and submode == "like"
+                if not scratch and not _like and not notes_data:
                     st.error("Il file MIDI non contiene note melodiche (i canali batteria vengono ignorati).")
                 else:
-                    final_bpm = _default_bpm(genre, g_defaults, seed) if use_default_bpm else bpm
+                    final_bpm = int(round(like_profile['bpm'])) if (_like and use_default_bpm) else (_default_bpm(genre, g_defaults, seed) if use_default_bpm else bpm)
                     if duration_mode == "Minuti:Secondi" and duration_seconds:
                         odd_ok = uses_odd_meter(mode, submode, bool(notes_data))
                         _plan = g_defaults.get('tempo_plan') if use_default_bpm else None
@@ -3598,7 +3830,7 @@ if _gen_clicked or _regen_flag:
                         headers = {}
                     else:
                         requested_bars = final_bars
-                        if scratch:
+                        if scratch or _like:
                             tracks, root, scale, headers, final_bars = generate_from_scratch(dict(g_run, transitions=use_trans, humanize=use_human, reverse_note=rev_note), dna, final_bars, seed, split_drums)
                         else:
                             file_bytes.seek(0)
