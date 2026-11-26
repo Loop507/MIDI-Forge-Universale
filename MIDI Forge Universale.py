@@ -1820,6 +1820,13 @@ def _read_midi_notes(data):
     return tpb, bpm or 120.0, sorted(notes)
 
 
+def _grid_phase(kick_steps, snare_steps):
+    """Di quanti sedicesimi (0-15) e' sfasata la griglia: il kick deve cadere su 0/8 e 4/12 e il rullante o clap su 4/12. kick_steps e snare_steps: Counter passo (0-15) -> colpi."""
+    wk, ws = {0: 3, 8: 2, 4: 2, 12: 2}, {4: 3, 12: 3}
+    if not (kick_steps or snare_steps): return 0
+    return max(range(16), key=lambda sh: (sum(c * wk.get((p - sh) % 16, 0) for p, c in kick_steps.items()) + sum(c * ws.get((p - sh) % 16, 0) for p, c in snare_steps.items()), -sh))
+
+
 def analyze_midi_profile(data):
     """Profilo di un MIDI: fase della griglia, tonalita' e modo, giri di accordi, pattern di batteria e basso su 16 passi, struttura a blocchi di 8 battute."""
     tpb, bpm, notes = _read_midi_notes(data)
@@ -1829,8 +1836,7 @@ def analyze_midi_profile(data):
     # 1) fase: di quanti sedicesimi la griglia e' sfasata (kick e rullante devono cadere su 0/8 e 4/12)
     dr0 = [n for n in notes if n[4] == 9]
     kk, ss = Counter(st16(n[0]) for n in dr0 if n[2] in _P_KICK), Counter(st16(n[0]) for n in dr0 if n[2] in _P_SNARE + _P_CLAP)
-    wk, ws = {0: 3, 8: 2, 4: 2, 12: 2}, {4: 3, 12: 3}
-    shift = max(range(16), key=lambda sh: (sum(c * wk.get((p - sh) % 16, 0) for p, c in kk.items()) + sum(c * ws.get((p - sh) % 16, 0) for p, c in ss.items()), -sh)) if (kk or ss) else 0
+    shift = _grid_phase(kk, ss)
     sh_t = shift * step
     notes = [(a - sh_t, b - sh_t, p, v, ch, ti, nm) for a, b, p, v, ch, ti, nm in notes if a - sh_t >= 0]
     drums = [n for n in notes if n[4] == 9]
@@ -1967,6 +1973,148 @@ def analyze_midi_profile(data):
             'steps': {'kick': p_kick, 'snare': p_snare, 'clap': p_clap, 'hat': p_hat, 'bass': p_bass}}
 
 
+def audio_to_virtual_midi(y, sr):
+    """Audio -> MIDI virtuale con solo DSP (librosa): tempo e griglia a sedicesimi (retta ai minimi quadrati sui battiti, come fa MuScriptor), attacchi di kick, rullante/clap e hi-hat per banda di frequenza
+    sull'onda percussiva, note di basso dal CQT dopo il transiente del kick e accordi per battuta dal cromagramma. Il MIDI cosi' ottenuto va poi in analyze_midi_profile.
+    Limiti: niente melodia (lead), il basso e' approssimato, i brani con tempo variabile funzionano male."""
+    import numpy as np
+    import librosa
+    y = np.asarray(y, dtype=np.float32)
+    if y.ndim > 1: y = y.mean(axis=0)
+    y = y[: int(sr * 600)]
+    if len(y) < sr * 8: raise ValueError("Audio troppo corto (servono almeno 8 secondi).")
+    hop, n_fft = 512, 1024
+    onset_env = librosa.onset.onset_strength(y=y, sr=sr, hop_length=hop)
+    _t, beats = librosa.beat.beat_track(onset_envelope=onset_env, sr=sr, hop_length=hop, start_bpm=128.0, tightness=120)
+    bt = librosa.frames_to_time(beats, sr=sr, hop_length=hop)
+    if len(bt) < 8: raise ValueError("Battiti non rilevati: serve un brano con un ritmo regolare.")
+    period, t0 = np.polyfit(np.arange(len(bt)), bt, 1)                    # tempo costante: retta ai minimi quadrati sui battiti
+    bpm = 60.0 / float(period)
+    while bpm < 90: bpm, period = bpm * 2, period / 2
+    while bpm > 180: bpm, period = bpm / 2, period * 2
+    dur = len(y) / sr; fps = sr / hop                                       # frame al secondo
+    env_t = np.arange(len(onset_env)) / fps
+    best_sc = None                                                          # la griglia di battiti che cade sugli attacchi piu' forti (corregge il piccolo errore di tempo, che in un brano lungo farebbe scivolare la griglia)
+    for bpm_c in bpm * (1 + np.linspace(-0.03, 0.03, 121)):
+        per = 60.0 / bpm_c
+        for off in np.linspace(0, per, 24, endpoint=False):
+            tt = np.arange(off, dur - 0.05, per)
+            sc = float(np.interp(tt, env_t, onset_env).mean())
+            if best_sc is None or sc > best_sc[0]: best_sc = (sc, bpm_c, off)
+    bpm, period, t0 = best_sc[1], 60.0 / best_sc[1], best_sc[2]
+    stp = float(period) / 4.0                                               # durata di un sedicesimo in secondi
+    g0 = float(t0) - math.floor(float(t0) / stp) * stp
+    nstep = int((dur - g0) / stp)
+    S = np.abs(librosa.stft(y, n_fft=n_fft, hop_length=hop))
+    Hs, P = librosa.decompose.hpss(S)                                       # Hs = parte armonica, P = parte percussiva
+    fr = librosa.fft_frequencies(sr=sr, n_fft=n_fft)
+    band = lambda lo, hi: P[(fr >= lo) & (fr < hi)].sum(axis=0)
+    flux = lambda e: np.maximum(0, np.diff(e, prepend=e[0]))
+    F = {'kick': flux(band(30, 120)), 'snare': flux(band(1500, 5000)), 'hat': flux(band(7000, sr / 2 - 1))}
+    nfr = len(F['kick'])
+
+    def hits(f, thr_k=0.2):
+        """Passi della griglia con un attacco: il picco sul passo deve superare di 3 volte il livello tra un passo e l'altro (assenza di strumento = nessun colpo)."""
+        on = np.zeros(nstep); off = np.zeros(nstep)
+        for j in range(nstep):
+            c = int(round((g0 + j * stp) * fps)); m = int(round((g0 + (j + 0.5) * stp) * fps))
+            if c + 3 >= nfr or m + 2 >= nfr: break
+            on[j] = f[max(0, c - 1):c + 3].max(); off[j] = f[max(0, m - 1):m + 2].mean()
+        base = np.median(off) + 1e-9
+        thr = max(3.0 * base, thr_k * np.percentile(on, 98))
+        return on >= thr
+    H = {k: hits(F[k], 0.12 if k == 'hat' else 0.2) for k in F}
+    kk = Counter(j % 16 for j in np.nonzero(H['kick'])[0]); ss = Counter(j % 16 for j in np.nonzero(H['snare'])[0])
+    sn_tot = sum(ss.values())
+    top2 = sorted(ss.values(), reverse=True)[:2]
+    sn_ok = sn_tot >= 0.25 * nstep / 16 and len(top2) == 2 and sum(top2) >= 0.6 * sn_tot and any(abs(a - b) % 16 == 8 for a in ss for b in ss if ss[a] == top2[0] and ss[b] == top2[1])
+    if not sn_ok: ss = Counter()                                            # rullante sparso o troppo raro: probabili falsi colpi (campane, armonici), la fase si decide col solo kick
+    sh = _grid_phase(kk, ss)                                                # l'inizio battuta e' dove cadono kick e rullante
+    j0 = sh
+    nbar = (nstep - j0) // 16
+    if nbar < 4: raise ValueError("Brano troppo corto per l'analisi (servono almeno 4 battute).")
+    # basso: CQT (C1-B3) nella parte del passo dopo il transiente del kick; accordi: cromagramma C3-B6 per battuta
+    C = np.abs(librosa.cqt(y, sr=sr, hop_length=hop, fmin=librosa.note_to_hz('C1'), n_bins=84, bins_per_octave=12))
+    nc = C.shape[1]
+    def seg(j, a, b):
+        i0 = int((g0 + (j + a) * stp) * fps); i1 = max(i0 + 1, int((g0 + (j + b) * stp) * fps)); return max(0, min(i0, nc - 1)), min(nc, i1)
+    bass_e = np.zeros(nstep); bass_p = np.zeros(nstep, dtype=int); bass_rise = np.zeros(nstep); bass_chg = np.zeros(nstep, dtype=bool)
+    for j in range(nstep):
+        i0, i1 = seg(j, 0.45, 0.95)
+        if i1 <= i0: continue
+        v = C[:36, i0:i1].mean(axis=1); bass_p[j] = int(v.argmax()); bass_e[j] = v.max() if v.max() >= 2.0 * (np.median(v) + 1e-9) else 0.0
+        a0, a1 = seg(j, 0.20, 0.50); ve = C[:36, a0:max(a0 + 1, a1)].mean(axis=1)
+        if j > 0:
+            pj, pe = seg(j - 1, 0.60, 0.95); e_prev = C[:36, pj:max(pj + 1, pe)].mean(axis=1).max()
+            bass_rise[j] = ve.max() / (e_prev + 1e-9)
+            bass_chg[j] = int(ve.argmax()) != bass_p[j - 1] and ve[int(ve.argmax())] > 1.3 * ve[bass_p[j - 1]]      # il basso cambia nota
+    bthr = 0.25 * np.percentile(bass_e[bass_e > 0], 95) if np.any(bass_e > 0) else 1e9
+    bass_notes = []                                                         # (passo, passi di durata, altezza)
+    kick_zone = np.zeros(nstep, dtype=int)
+    for jj in np.nonzero(H['kick'])[0]:
+        kick_zone[jj] = 2; kick_zone[jj + 1: jj + 3] = np.maximum(kick_zone[jj + 1: jj + 3], 1)      # 2 = passo del kick, 1 = i due passi dopo
+    def attack(j):
+        if kick_zone[j] == 2: return False                                  # sul passo del kick non si distingue il basso: nessun attacco
+        r = bass_rise[j] > (1.4 if kick_zone[j] == 1 else 1.15) or bass_chg[j]
+        return bool(j == 0 or (bass_e[j - 1] < bthr and kick_zone[j] == 0) or r)
+    j = 0
+    while j < nstep:
+        if bass_e[j] >= bthr and attack(j):
+            k = j + 1
+            while k < nstep and bass_e[k] >= bthr and not attack(k): k += 1
+            bass_notes.append((j, k - j, 24 + bass_p[j])); j = k
+        else: j += 1
+    pcw = []; hen = []
+    for k in range(nbar):
+        i0, i1 = seg(j0 + 16 * k, 0.0, 16.0); blk = C[24:72, i0:max(i0 + 1, i1)]
+        pcw.append(blk.mean(axis=1).reshape(4, 12).sum(axis=0)); hen.append(float(blk.mean()))
+    mid_b = (fr >= 300) & (fr < 2000)                                       # armonia presente se in questa banda domina la parte armonica su quella percussiva
+    hmid, pmid = Hs[mid_b].sum(axis=0), P[mid_b].sum(axis=0)
+    hfrac = []
+    for k in range(nbar):
+        i0, i1 = seg(j0 + 16 * k, 0.0, 16.0); i1 = max(i0 + 1, i1)
+        hfrac.append(float(hmid[i0:i1].sum() / (hmid[i0:i1].sum() + pmid[i0:i1].sum() + 1e-9)))
+    TB = 480
+    mid = mido.MidiFile(ticks_per_beat=TB)
+    t0m = mido.MidiTrack(); t0m.append(mido.MetaMessage('set_tempo', tempo=mido.bpm2tempo(bpm), time=0)); mid.tracks.append(t0m)
+    def track(name, ch, evs):
+        t = mido.MidiTrack(); t.append(mido.MetaMessage('track_name', name=name, time=0)); msgs = []
+        for tick, dtk, note in evs:
+            msgs.append((tick, 1, mido.Message('note_on', channel=ch, note=note, velocity=100))); msgs.append((tick + dtk, 0, mido.Message('note_off', channel=ch, note=note, velocity=0)))
+        last = 0
+        for tick, _o, m in sorted(msgs, key=lambda x: (x[0], x[1])): t.append(m.copy(time=tick - last)); last = tick
+        mid.tracks.append(t)
+    dr = []
+    for key, pit in (('kick', 36), ('snare', 39), ('hat', 42)):
+        dr += [((j - j0) * TB // 4, TB // 8, pit) for j in np.nonzero(H[key])[0] if j >= j0]
+    track('drums', 9, dr)
+    track('bass', 0, [((j - j0) * TB // 4, n * TB // 4 - 10, pt) for j, n, pt in bass_notes if j >= j0])
+    ch = []
+    for k in range(nbar):
+        if hfrac[k] < 0.6: continue
+        w = pcw[k]; top = [pc for pc in np.argsort(-w)[:4] if w[pc] >= 0.45 * w.max()]
+        ch += [(k * 4 * TB, 4 * TB - 10, 60 + int(pc)) for pc in top]
+    track('harmony', 1, ch)
+    import io as _io
+    buf = _io.BytesIO(); mid.save(file=buf)
+    return buf.getvalue(), {'bpm': bpm, 'phase_shift_steps': sh, 'bars': nbar, 'hits': {k: int(H[k].sum()) for k in H}, 'bass_notes': len(bass_notes)}
+
+
+AUDIO_EXT = ('.wav', '.mp3', '.flac', '.ogg', '.m4a')
+
+
+def profile_from_upload(name, data):
+    """Profilo da un file caricato: un MIDI si analizza direttamente, un audio passa prima dall'analisi DSP (MIDI virtuale)."""
+    if name.lower().endswith(AUDIO_EXT):
+        try: import librosa
+        except ImportError: raise ValueError("Per analizzare un audio serve la libreria librosa (aggiungila a requirements.txt).")
+        y, sr = librosa.load(io.BytesIO(data), sr=22050, mono=True, duration=600)
+        vm, info = audio_to_virtual_midi(y, sr)
+        p = analyze_midi_profile(vm); p['from_audio'] = info
+        return p
+    return analyze_midi_profile(data)
+
+
 def profile_genre(base, p):
     """Genere 'simile': parte dal genere scelto (stile, suoni, regole) e ne sostituisce BPM, pattern, giri di accordi e struttura con quelli del profilo."""
     g = dict(base)
@@ -1986,6 +2134,7 @@ def profile_summary(p):
             f"Giro A: {deg(p['loops'][0])} | giro B: {deg(p['loops'][1])}" + (" | basso a pedale sulla tonica" if p['pedal'] else ""),
             f"Kick   {f(p['kick'])}", f"Snare  {f(p['snare'])}", f"Clap   {f(p['clap'])}", f"Hat    {f(p['hat'])}", f"Basso  {f(p['bass'])} ({p['roles']['bass_notes_bar']} note per battuta)",
             f"Ruoli: basso = {p['roles']['bass']} | armonia = {', '.join(p['roles']['harmony']) or '-'} | lead = {', '.join(p['roles']['lead']) or '-'}",
+            *(["Analisi audio sperimentale (solo DSP): tempo e griglia sono affidabili, basso e struttura meno; controlla il profilo prima di generare."] if p.get('from_audio') else []),
             "Struttura: " + ' | '.join(f"{b} battute: {'+'.join(sorted(l))}" for _n, b, l in p['timeline'])]
 
 
@@ -3649,7 +3798,7 @@ with col1:
         mode = st.selectbox("Modalità Principale", ["minimal", "multitrack"], format_func=lambda x: {"minimal": "Minimal (3 tracce)", "multitrack": "Multitraccia (7+ tracce)"}[x], key='mode')
         submode = "generate" if mode == "minimal" else "generative"
     else:
-        uploaded_file = st.file_uploader("Carica il tuo file MIDI (.mid o .midi)", type=["mid", "midi"])
+        uploaded_file = st.file_uploader("Carica il tuo file MIDI (.mid o .midi), oppure un audio (.wav .mp3 .flac) per \u00abBrano simile\u00bb", type=["mid", "midi", "wav", "mp3", "flac", "ogg", "m4a"])
         mode = st.selectbox("Modalità Principale", ["minimal", "multitrack"], format_func=lambda x: {"minimal": "Minimal (3 tracce)", "multitrack": "Multitraccia (7+ tracce)"}[x], key='mode')
         if mode == "minimal":
             submode = st.selectbox("Sotto-modalità", ["extract", "generate"], format_func=lambda x: {"extract": "Remix (riarrangia le note originali)", "generate": "Nuovo tema (dalle note originali)"}[x], key='submode_minimal')
@@ -3658,7 +3807,8 @@ with col1:
             if submode == "like" and uploaded_file is not None:
                 _lk = (uploaded_file.name, uploaded_file.size)
                 if st.session_state.get('_like_key') != _lk:
-                    try: st.session_state['_like_prof'], st.session_state['_like_err'] = analyze_midi_profile(uploaded_file.getvalue()), None
+                    try:
+                        with st.spinner("Analisi in corso..."): st.session_state['_like_prof'], st.session_state['_like_err'] = profile_from_upload(uploaded_file.name, uploaded_file.getvalue()), None
                     except Exception as _e: st.session_state['_like_prof'], st.session_state['_like_err'] = None, str(_e)
                     st.session_state['_like_key'] = _lk
                 like_profile = st.session_state.get('_like_prof')
@@ -3782,6 +3932,8 @@ _regen_flag = st.session_state.pop('_regen_run', False)
 if _gen_clicked or _regen_flag:
     if not scratch and not uploaded_file:
         st.error("Carica prima un file MIDI!")
+    elif (not scratch) and uploaded_file.name.lower().endswith(AUDIO_EXT) and not (mode == "multitrack" and submode == "like"):
+        st.error("Un file audio si usa solo con Multitraccia \u2192 Brano simile.")
     else:
         with st.spinner("Generazione in corso..."):
             try:
